@@ -1,5 +1,5 @@
 //
-// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -9,7 +9,47 @@
 
 #include "nng/nng.h"
 
+// Establish the platform header order before acutest includes windows.h.
+#include "tls_common.h"
+
 #include "../../testing/nuts.h"
+
+void
+test_tls_datagram_truncation(void)
+{
+	nni_tls_conn conn = { 0 };
+	nng_msg     *msg;
+	uint8_t      buf[8];
+	size_t       len;
+
+	// Exercise the BIO datagram boundary without a TLS handshake. Mark
+	// the BIO closed so a read cannot start underlying I/O.
+	conn.msg_oriented = true;
+	conn.bio_closed   = true;
+	nni_mtx_init(&conn.bio_lock);
+	nni_lmq_init(&conn.bio_recv_lmq, 2);
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_append(msg, "first datagram", 14));
+	NUTS_PASS(nni_lmq_put(&conn.bio_recv_lmq, msg));
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_append(msg, "second", 6));
+	NUTS_PASS(nni_lmq_put(&conn.bio_recv_lmq, msg));
+
+	len = 3;
+	NUTS_PASS(nng_tls_engine_recv(&conn, buf, &len));
+	NUTS_TRUE(len == 3);
+	NUTS_TRUE(memcmp(buf, "fir", len) == 0);
+	len = sizeof(buf);
+	NUTS_PASS(nng_tls_engine_recv(&conn, buf, &len));
+	NUTS_TRUE(len == 6);
+	NUTS_TRUE(memcmp(buf, "second", len) == 0);
+	len = sizeof(buf);
+	NUTS_FAIL(nng_tls_engine_recv(&conn, buf, &len), NNG_EAGAIN);
+	NUTS_TRUE(conn.bio_recv_msg == NULL);
+
+	nni_lmq_fini(&conn.bio_recv_lmq);
+	nni_mtx_fini(&conn.bio_lock);
+}
 
 void
 test_tls_config_version(void)
@@ -38,6 +78,32 @@ test_tls_config_version(void)
 	NUTS_PASS(nng_tls_config_version(cfg, NNG_TLS_1_2, NNG_TLS_1_3));
 
 	nng_tls_config_free(cfg);
+}
+
+void
+test_tls_config_single_identity(void)
+{
+	nng_tls_config    *cfg;
+	const nng_tls_mode modes[] = {
+		NNG_TLS_MODE_CLIENT,
+		NNG_TLS_MODE_SERVER,
+	};
+
+	for (size_t i = 0; i < NNI_NUM_ELEMENTS(modes); i++) {
+		NUTS_PASS(nng_tls_config_alloc(&cfg, modes[i]));
+		NUTS_PASS(nng_tls_config_own_cert(
+		    cfg, nuts_server_crt, nuts_server_key, NULL));
+		// No endpoint uses the configuration yet: this must be the
+		// single-identity guard, not the busy-after-first-use guard.
+		NUTS_TRUE(!cfg->busy);
+		NUTS_FAIL(nng_tls_config_own_cert(cfg, nuts_ecdsa_server_crt,
+		              nuts_ecdsa_server_key, "different password"),
+		    NNG_EBUSY);
+		NUTS_FAIL(nng_tls_config_own_cert(
+		              cfg, nuts_server_crt, nuts_server_key, NULL),
+		    NNG_EBUSY);
+		nng_tls_config_free(cfg);
+	}
 }
 
 void
@@ -793,7 +859,9 @@ test_tls_psk_config_busy(void)
 }
 
 TEST_LIST = {
+	{ "tls datagram truncation", test_tls_datagram_truncation },
 	{ "tls config version", test_tls_config_version },
+	{ "tls config single identity", test_tls_config_single_identity },
 	{ "tls conn refused", test_tls_conn_refused },
 	{ "tls large message", test_tls_large_message },
 	{ "tls ecdsa", test_tls_ecdsa },
