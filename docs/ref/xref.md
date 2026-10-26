@@ -272,6 +272,8 @@
 [`nng_tls_config_server_name`]: ../api/tls.md#certificates-and-keys
 [`nng_tls_config_psk`]: ../api/tls.md#pre-shared-keys
 [`nng_tls_config_version`]: ../api/tls.md#tls-versions
+[`nng_tls_config_groups`]: ../api/tls.md#key-exchange-groups
+[`nng_tls_group`]: ../api/tls.md#key-exchange-groups
 [`nng_device`]: ../api/device.md
 [`nng_device_aio`]: ../api/device.md#asynchronous-devices
 [`nng_socket_set`]: ../api/sock.md#socket-options
@@ -555,6 +557,7 @@
 [`NNG_OPT_TLS_PEER_CN`]: ../tran/tls.md#NNG_OPT_TLS_PEER_CN
 [`NNG_OPT_UDP_CONN_RETRY`]: ../tran/udp.md#NNG_OPT_UDP_CONN_RETRY
 [`NNG_OPT_UDP_CONN_EXPIRE`]: ../tran/udp.md#NNG_OPT_UDP_CONN_EXPIRE
+[`NNG_OPT_DTLS_CONN_RATE`]: ../tran/dtls.md#peer-admission
 [`NNG_OPT_UDP_MAX_PEERS`]: ../tran/udp.md#NNG_OPT_UDP_MAX_PEERS
 [`NNG_OPT_WS_HEADER`]: ../tran/websocket.md#NNG_OPT_WS_HEADER
 [`NNG_OPT_WS_HEADER_NEXT`]: ../tran/websocket.md#NNG_OPT_WS_HEADER_NEXT

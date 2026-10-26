@@ -915,6 +915,7 @@ test_dtls_pending_expiry(void)
 	    &client_events.aio, dtls_deadline_done, &client_events));
 	NUTS_PASS(nng_listener_create(&l, server, "dtls4://127.0.0.1:0"));
 	NUTS_PASS(nng_listener_set_tls(l, scfg));
+	NUTS_PASS(nng_listener_set_ms(l, NNG_OPT_UDP_CONN_EXPIRE, 2000));
 	NUTS_PASS(nng_listener_set_size(l, NNG_OPT_UDP_MAX_PEERS, 1));
 	NUTS_PASS(nng_listener_start(l, 0));
 	NUTS_PASS(nng_listener_get_url(l, &url));
@@ -970,10 +971,10 @@ test_dtls_pending_expiry(void)
 		NUTS_FAIL(client_events.result, NNG_ETIMEDOUT);
 		NUTS_PASS(nng_dialer_close(retry));
 #ifdef NNG_ENABLE_STATS
-		// A pending peer gets the default 25-second negotiation
+		// A pending peer gets the configured negotiation
 		// deadline. TLS traffic alone must not keep it alive forever.
 		bool     expired = false;
-		nng_time until   = nng_clock() + 35000;
+		nng_time until   = nng_clock() + 5000;
 		do {
 			nng_stat       *stats;
 			const nng_stat *listener, *inactive;
@@ -989,10 +990,10 @@ test_dtls_pending_expiry(void)
 			}
 		} while (!expired && nng_clock() < until);
 		NUTS_TRUE(expired);
-		NUTS_AFTER(start + 25000);
+		NUTS_AFTER(start + 2000);
 #else
 		// Still verify slot recovery when statistics are disabled.
-		nng_msleep(25000);
+		nng_msleep(2000);
 #endif
 		// A fresh dialer must be admitted after the half-open peer is
 		// reaped; allow time for TLS and asynchronous pipe cleanup.
@@ -1005,7 +1006,7 @@ test_dtls_pending_expiry(void)
 		NUTS_PASS(nng_dialer_start(retry, NNG_FLAG_NONBLOCK));
 		if (dtls_deadline_wait(
 		        &server_events, 1, 0, false, DTLS_STRESS_TIMEOUT)) {
-			NUTS_TRUE(server_events.added_at >= start + 25000);
+			NUTS_TRUE(server_events.added_at >= start + 2000);
 		}
 		dtls_deadline_wait(&client_events, 1, 0, false, 2000);
 	}
@@ -1168,6 +1169,57 @@ test_dtls_version_fallback(void)
 	    NNG_TLS_1_2, NNG_TLS_1_2, NNG_TLS_1_2, NNG_TLS_1_3, false);
 	dtls_wire_loss_replay(
 	    NNG_TLS_1_2, NNG_TLS_1_3, NNG_TLS_1_2, NNG_TLS_1_2, false);
+}
+
+static void
+test_dtls_groups(void)
+{
+	nng_socket          server, client;
+	nng_listener        listener;
+	nng_dialer          dialer;
+	const nng_url      *url;
+	nng_tls_config     *scfg, *ccfg;
+	const nng_tls_group groups[] = { NNG_TLS_GRP_SECP384R1,
+		NNG_TLS_GRP_SECP256R1 };
+
+	// Probe before any assertions so unsupported builds can skip.
+	nng_err rv = nng_tls_config_alloc(&scfg, NNG_TLS_MODE_SERVER);
+	if (rv != NNG_OK) {
+		NUTS_PASS(rv);
+		return;
+	}
+	rv = nng_tls_config_groups(scfg, groups, 2);
+	if (rv == NNG_ENOTSUP) {
+		nng_tls_config_free(scfg);
+		NUTS_SKIP("engine has no group configuration support");
+		return;
+	}
+	NUTS_PASS(rv);
+	ccfg = tls_client_config();
+	NUTS_PASS(nng_tls_config_own_cert(
+	    scfg, nuts_server_crt, nuts_server_key, NULL));
+	NUTS_PASS(nng_tls_config_groups(ccfg, groups + 1, 1));
+	NUTS_PASS(nng_tls_config_version(scfg, NNG_TLS_1_2, NNG_TLS_1_2));
+	NUTS_PASS(nng_tls_config_version(ccfg, NNG_TLS_1_2, NNG_TLS_1_2));
+	NUTS_OPEN(server);
+	NUTS_OPEN(client);
+	NUTS_PASS(nng_socket_set_ms(client, NNG_OPT_SENDTIMEO, 5000));
+	NUTS_PASS(nng_socket_set_ms(server, NNG_OPT_RECVTIMEO, 5000));
+	NUTS_PASS(
+	    nng_listener_create(&listener, server, "dtls4://127.0.0.1:0"));
+	NUTS_PASS(nng_listener_set_tls(listener, scfg));
+	NUTS_PASS(nng_listener_start(listener, 0));
+	NUTS_PASS(nng_listener_get_url(listener, &url));
+	NUTS_PASS(nng_dialer_create_url(&dialer, client, url));
+	NUTS_PASS(nng_dialer_set_tls(dialer, ccfg));
+	NUTS_PASS(nng_dialer_set_ms(dialer, NNG_OPT_UDP_CONN_EXPIRE, 5000));
+	NUTS_PASS(nng_dialer_start(dialer, 0));
+	NUTS_SEND(client, "DTLS configured groups");
+	NUTS_RECV(server, "DTLS configured groups");
+	NUTS_CLOSE(client);
+	NUTS_CLOSE(server);
+	nng_tls_config_free(ccfg);
+	nng_tls_config_free(scfg);
 }
 
 static void
@@ -2206,6 +2258,7 @@ NUTS_TESTS = {
 	{ "dtls pending expiry", test_dtls_pending_expiry },
 	{ "dtls TLS 1.3 only", test_dtls_tls13_only },
 	{ "dtls version fallback", test_dtls_version_fallback },
+	{ "dtls groups", test_dtls_groups },
 	{ "dtls version mismatch", test_dtls_version_mismatch },
 	{ "dtls port zero bind", test_dtls_port_zero_bind },
 	{ "dtls IPv6", test_dtls_ipv6 },
