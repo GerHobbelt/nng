@@ -4,6 +4,8 @@
   // GitHub Pages omits Jekyll's underscore-prefixed include directories from
   // the published site, so use the source fragment from the deployed branch.
   var siteHeaderUrl = "https://raw.githubusercontent.com/nanomsg/nng/gh-pages/_includes/header-nng.html";
+  var versionManifestUrl = "/ref/dev/versions.json";
+  var siteHeaderPromise;
 
   function enableMenuToggle(header) {
     var toggle = header.querySelector(".navbar-burger");
@@ -21,11 +23,16 @@
   }
 
   function addSiteHeader() {
-    if (document.querySelector(".nn-header")) {
-      return;
+    if (siteHeaderPromise) {
+      return siteHeaderPromise;
     }
 
-    fetch(siteHeaderUrl)
+    if (document.querySelector(".nn-header")) {
+      siteHeaderPromise = Promise.resolve(document.querySelector(".nn-header"));
+      return siteHeaderPromise;
+    }
+
+    siteHeaderPromise = fetch(siteHeaderUrl)
       .then(function (response) {
         if (!response.ok) {
           throw new Error("Unable to load the NNG site header");
@@ -51,6 +58,78 @@
         });
         document.body.insertAdjacentElement("afterbegin", header);
         enableMenuToggle(header);
+        return header;
+      })
+      .catch(function (error) {
+        console.warn(error.message);
+        return null;
+      });
+
+    return siteHeaderPromise;
+  }
+
+  function currentVersionId() {
+    var match = window.location.pathname.match(/^\/ref\/([^/]+)(?:\/|$)/);
+    return match ? match[1] : null;
+  }
+
+  function addVersionSelector(versions) {
+    var toolbar = document.querySelector("#mdbook-menu-bar .right-buttons");
+    var headerMenu = document.querySelector(".nn-header .navbar-end");
+
+    if ((!toolbar && !headerMenu) || document.querySelector(".nng-version-picker")) {
+      return;
+    }
+
+    var picker = document.createElement("div");
+    picker.className = "nng-version-picker";
+
+    var label = document.createElement("label");
+    label.className = "nng-version-label";
+    label.htmlFor = "nng-version-select";
+    label.textContent = "Version";
+
+    var select = document.createElement("select");
+    select.id = "nng-version-select";
+    select.setAttribute("aria-label", "Documentation version");
+
+    versions.forEach(function (version) {
+      var option = document.createElement("option");
+      option.value = version.href;
+      option.textContent = version.label;
+      option.selected = version.id === currentVersionId();
+      select.appendChild(option);
+    });
+
+    select.addEventListener("change", function () {
+      window.location.assign(select.value);
+    });
+
+    picker.appendChild(label);
+    picker.appendChild(select);
+    if (toolbar) {
+      toolbar.insertBefore(picker, toolbar.firstChild);
+    } else {
+      picker.classList.add("navbar-item", "nng-header-version-picker");
+      headerMenu.insertBefore(picker, headerMenu.firstChild);
+    }
+  }
+
+  function addVersionPicker() {
+    fetch(versionManifestUrl, { cache: "no-cache" })
+      .then(function (response) {
+        if (!response.ok) {
+          throw new Error("Unable to load documentation versions");
+        }
+        return response.json();
+      })
+      .then(function (manifest) {
+        if (!manifest || !Array.isArray(manifest.versions)) {
+          throw new Error("Documentation version manifest is invalid");
+        }
+        return addSiteHeader().then(function () {
+          addVersionSelector(manifest.versions);
+        });
       })
       .catch(function (error) {
         console.warn(error.message);
@@ -58,8 +137,12 @@
   }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", addSiteHeader);
+    document.addEventListener("DOMContentLoaded", function () {
+      addSiteHeader();
+      addVersionPicker();
+    });
   } else {
     addSiteHeader();
+    addVersionPicker();
   }
 }());
