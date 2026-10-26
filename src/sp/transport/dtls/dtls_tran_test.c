@@ -12,7 +12,14 @@
 
 #include "nng/nng.h"
 
+#include "../../../core/nng_impl.h"
+#include "../../../core/sockimpl.h"
 #include "../../../testing/nuts.h"
+
+// Test-library-only hook for controlling resolver callback completion.
+extern void    nni_dtls_test_resolv_gate(void *, nni_aio **);
+extern nng_err nni_dtls_test_send_gate(
+    void *, nng_pipe, nni_aio **, nni_aio *, bool *);
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -92,7 +99,7 @@ typedef struct {
 	unsigned     client_records;
 	unsigned     server_records;
 	unsigned     duplicates;
-	int          error;
+	nng_err      error;
 } dtls_proxy;
 
 static void
@@ -103,7 +110,7 @@ dtls_proxy_run(void *arg)
 	nng_sockaddr from;
 	uint8_t     *buf = p->buf;
 	nng_iov      iov;
-	int          rv;
+	nng_err      rv;
 	for (;;) {
 		iov.iov_buf = buf;
 		iov.iov_len = DTLS_PROXY_BUFSIZE;
@@ -111,8 +118,8 @@ dtls_proxy_run(void *arg)
 		nng_aio_set_input(p->recv, 0, &from);
 		nng_udp_recv(p->udp, p->recv);
 		nng_aio_wait(p->recv);
-		if ((rv = nng_aio_result(p->recv)) != 0) {
-			p->error = rv == NNG_ECLOSED ? 0 : rv;
+		if ((rv = nng_aio_result(p->recv)) != NNG_OK) {
+			p->error = rv == NNG_ECLOSED ? NNG_OK : rv;
 			return;
 		}
 		iov.iov_len = nng_aio_count(p->recv);
@@ -156,8 +163,8 @@ dtls_proxy_run(void *arg)
 			nng_aio_set_iov(p->send, 1, &iov);
 			nng_udp_send(p->udp, p->send);
 			nng_aio_wait(p->send);
-			if ((rv = nng_aio_result(p->send)) != 0) {
-				p->error = rv == NNG_ECLOSED ? 0 : rv;
+			if ((rv = nng_aio_result(p->send)) != NNG_OK) {
+				p->error = rv == NNG_ECLOSED ? NNG_OK : rv;
 				return;
 			}
 		}
@@ -172,7 +179,7 @@ typedef struct {
 	uint64_t added_at;
 	uint64_t removed_at;
 	bool     done;
-	int      result;
+	nng_err  result;
 	nng_aio *aio;
 	nng_pipe pipe;
 	bool     hold_remove;
@@ -557,16 +564,47 @@ test_dtls_retry_before_reap(void)
 	test_dtls_retry(false, true);
 }
 
+typedef struct {
+	nng_mtx *mtx;
+	nng_cv  *cv;
+	unsigned ready;
+} dtls_close_events;
+
 static void
-test_dtls_reconnect(void)
+dtls_close_ready(void *arg)
+{
+	dtls_close_events *events = arg;
+	nng_mtx_lock(events->mtx);
+	events->ready++;
+	nng_cv_wake(events->cv);
+	nng_mtx_unlock(events->mtx);
+}
+
+static void
+dtls_close_wait(dtls_close_events *events, unsigned ready)
+{
+	nng_time until = nng_clock() + DTLS_STRESS_TIMEOUT;
+	nng_mtx_lock(events->mtx);
+	while (events->ready < ready &&
+	    nng_cv_until(events->cv, until) == NNG_OK) { }
+	NUTS_TRUE(events->ready == ready);
+	nng_mtx_unlock(events->mtx);
+}
+
+static void
+test_dtls_reconnect_case(bool delay_send, bool expire)
 {
 	nng_socket           server, client;
 	nng_listener         l;
 	nng_dialer           d;
 	dtls_deadline_events server_events, client_events;
 	const nng_url       *url;
-	nng_tls_config      *scfg = tls_server_config();
-	nng_tls_config      *ccfg = tls_client_config();
+	nni_listener        *listener     = NULL;
+	dtls_close_events    close_events = { 0 };
+	nng_aio             *gate[2]      = { NULL, NULL };
+	nng_aio             *stopping     = NULL;
+	nng_tls_config      *scfg         = tls_server_config();
+	nng_tls_config      *ccfg         = tls_client_config();
 	NUTS_OPEN(server);
 	NUTS_OPEN(client);
 	dtls_deadline_init(&server_events, server);
@@ -589,10 +627,219 @@ test_dtls_reconnect(void)
 		nng_mtx_lock(server_events.mtx);
 		nng_pipe pipe = server_events.pipe;
 		nng_mtx_unlock(server_events.mtx);
+		if (delay_send) {
+			NUTS_PASS(nni_listener_find(
+			    &listener, (uint32_t) nng_listener_id(l)));
+			NUTS_PASS(nng_mtx_alloc(&close_events.mtx));
+			NUTS_PASS(
+			    nng_cv_alloc(&close_events.cv, close_events.mtx));
+			NUTS_PASS(nng_aio_alloc(
+			    &gate[0], dtls_close_ready, &close_events));
+			NUTS_PASS(nng_aio_alloc(&gate[1], NULL, NULL));
+			NUTS_PASS(nng_aio_alloc(
+			    &stopping, dtls_close_ready, &close_events));
+			NUTS_ASSERT(nni_aio_start(gate[1], NULL, NULL));
+			NUTS_PASS(nni_dtls_test_send_gate(
+			    listener->l_data, pipe, gate, stopping, NULL));
+			NUTS_PASS(nng_socket_set_ms(
+			    server, NNG_OPT_SENDTIMEO, DTLS_STRESS_TIMEOUT));
+			NUTS_PASS(nng_socket_set_ms(
+			    client, NNG_OPT_RECVTIMEO, DTLS_STRESS_TIMEOUT));
+			// The data reaches the client, but its TLS send
+			// callback remains held. Closing must queue DISC
+			// behind that send.
+			NUTS_SEND(server, "held send");
+			NUTS_RECV(client, "held send");
+			dtls_close_wait(&close_events, 1);
+		}
 		NUTS_PASS(nng_pipe_close(pipe));
-		connected = dtls_deadline_wait(
-		    &server_events, 2, 1, false, DTLS_STRESS_TIMEOUT);
-		connected = dtls_deadline_wait(&client_events, 2, 1, false,
+		if (delay_send) {
+			dtls_close_wait(&close_events, 2);
+			bool     closed = false;
+			nng_time until =
+			    nng_clock() + (expire ? DTLS_STRESS_TIMEOUT : 100);
+			do {
+				NUTS_PASS(
+				    nni_dtls_test_send_gate(listener->l_data,
+				        pipe, NULL, NULL, &closed));
+				if (closed) {
+					break;
+				}
+				nng_msleep(1);
+			} while (nng_clock() < until);
+			NUTS_TRUE(closed == expire);
+			connected = closed == expire;
+			nni_aio_finish(gate[1], NNG_OK, 0);
+		}
+		if (!expire && connected) {
+			connected = dtls_deadline_wait(
+			    &server_events, 2, 1, false, DTLS_STRESS_TIMEOUT);
+			connected = dtls_deadline_wait(&client_events, 2, 1,
+			                false, DTLS_STRESS_TIMEOUT) &&
+			    connected;
+			if (connected) {
+				NUTS_PASS(nng_socket_set_ms(client,
+				    NNG_OPT_SENDTIMEO, DTLS_STRESS_TIMEOUT));
+				NUTS_PASS(nng_socket_set_ms(server,
+				    NNG_OPT_RECVTIMEO, DTLS_STRESS_TIMEOUT));
+				NUTS_SEND(client, "reconnected");
+				NUTS_RECV(server, "reconnected");
+			}
+		}
+	}
+	if (listener != NULL) {
+		nni_listener_rele(listener);
+	}
+	NUTS_CLOSE(client);
+	NUTS_CLOSE(server);
+	nng_aio_free(gate[0]);
+	nng_aio_free(gate[1]);
+	nng_aio_free(stopping);
+	if (close_events.cv != NULL) {
+		nng_cv_free(close_events.cv);
+		nng_mtx_free(close_events.mtx);
+	}
+	dtls_deadline_fini(&client_events);
+	dtls_deadline_fini(&server_events);
+	nng_tls_config_free(ccfg);
+	nng_tls_config_free(scfg);
+}
+
+static void
+test_dtls_reconnect(void)
+{
+	test_dtls_reconnect_case(false, false);
+}
+
+static void
+test_dtls_close_pending_send(void)
+{
+	test_dtls_reconnect_case(true, false);
+}
+
+static void
+test_dtls_close_linger_expiry(void)
+{
+	test_dtls_reconnect_case(true, true);
+}
+
+typedef struct {
+	nni_dialer *dialer;
+	nng_aio    *aio;
+	nng_mtx    *mtx;
+	nng_cv     *cv;
+	bool        ready;
+	bool        started;
+	bool        returned;
+} dtls_resolver_retry;
+
+static void
+dtls_resolver_ready(void *arg)
+{
+	dtls_resolver_retry *retry = arg;
+	nng_mtx_lock(retry->mtx);
+	retry->ready = true;
+	nng_cv_wake(retry->cv);
+	nng_mtx_unlock(retry->mtx);
+}
+
+static void
+dtls_resolver_retry_run(void *arg)
+{
+	dtls_resolver_retry *retry = arg;
+	nng_mtx_lock(retry->mtx);
+	retry->started = true;
+	nng_cv_wake(retry->cv);
+	nng_mtx_unlock(retry->mtx);
+	retry->dialer->d_ops.d_connect(retry->dialer->d_data, retry->aio);
+	nng_mtx_lock(retry->mtx);
+	retry->returned = true;
+	nng_cv_wake(retry->cv);
+	nng_mtx_unlock(retry->mtx);
+}
+
+static void
+test_dtls_canceled_resolver_retry(void)
+{
+	nng_socket           server, client;
+	nng_listener         l;
+	nng_dialer           d;
+	nng_aio             *first, *gate[2];
+	nng_thread          *thread   = NULL;
+	bool                 released = false;
+	dtls_resolver_retry  retry    = { 0 };
+	dtls_deadline_events server_events, client_events;
+	const nng_url       *url;
+	nng_tls_config      *scfg = tls_server_config();
+	nng_tls_config      *ccfg = tls_client_config();
+	NUTS_OPEN(server);
+	NUTS_OPEN(client);
+	dtls_deadline_init(&server_events, server);
+	dtls_deadline_init(&client_events, client);
+	NUTS_PASS(nng_aio_alloc(
+	    &client_events.aio, dtls_deadline_done, &client_events));
+	NUTS_PASS(nng_listener_create(&l, server, "dtls4://127.0.0.1:0"));
+	NUTS_PASS(nng_listener_set_tls(l, scfg));
+	NUTS_PASS(nng_listener_start(l, 0));
+	NUTS_PASS(nng_listener_get_url(l, &url));
+	NUTS_PASS(nng_dialer_create_url(&d, client, url));
+	NUTS_PASS(nng_dialer_set_tls(d, ccfg));
+	NUTS_PASS(nni_dialer_find(&retry.dialer, (uint32_t) nng_dialer_id(d)));
+	NUTS_PASS(nng_mtx_alloc(&retry.mtx));
+	NUTS_PASS(nng_cv_alloc(&retry.cv, retry.mtx));
+	NUTS_PASS(nng_aio_alloc(&first, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&gate[0], dtls_resolver_ready, &retry));
+	NUTS_PASS(nng_aio_alloc(&gate[1], NULL, NULL));
+	NUTS_ASSERT(nni_aio_start(gate[1], NULL, NULL));
+	nni_dtls_test_resolv_gate(retry.dialer->d_data, gate);
+	// Exercise the transport directly: the public dialer only cancels
+	// its connect AIO during shutdown, when it cannot be retried.
+	retry.dialer->d_ops.d_connect(retry.dialer->d_data, first);
+	nng_time until = nng_clock() + DTLS_STRESS_TIMEOUT;
+	nng_mtx_lock(retry.mtx);
+	while (!retry.ready && nng_cv_until(retry.cv, until) == NNG_OK) { }
+	bool ready = retry.ready;
+	NUTS_TRUE(ready);
+	nng_mtx_unlock(retry.mtx);
+	if (!ready) {
+		goto cleanup;
+	}
+	nni_aio_abort(first, NNG_ECANCELED);
+	nng_aio_wait(first);
+	NUTS_FAIL(nng_aio_result(first), NNG_ECANCELED);
+	retry.aio = client_events.aio;
+	NUTS_PASS(nng_thread_create(&thread, dtls_resolver_retry_run, &retry));
+	nng_mtx_lock(retry.mtx);
+	until = nng_clock() + DTLS_STRESS_TIMEOUT;
+	while (!retry.started && nng_cv_until(retry.cv, until) == NNG_OK) { }
+	NUTS_TRUE(retry.started);
+	until = nng_clock() + 200;
+	while (!retry.returned && nng_cv_until(retry.cv, until) == NNG_OK) { }
+	bool returned = retry.returned;
+	NUTS_TRUE(!returned);
+	nng_mtx_unlock(retry.mtx);
+	if (returned) {
+		// On regression, remove the premature retry before releasing
+		// the old callback so it cannot start a second receive loop.
+		nni_aio_abort(client_events.aio, NNG_ECANCELED);
+		nng_aio_wait(client_events.aio);
+	}
+	nni_aio_finish(gate[1], NNG_OK, 0);
+	released = true;
+	nng_thread_destroy(thread);
+	thread = NULL;
+	if (!dtls_deadline_wait(
+	        &client_events, 0, 0, true, DTLS_STRESS_TIMEOUT)) {
+		nni_aio_abort(client_events.aio, NNG_ECANCELED);
+	}
+	nng_aio_wait(client_events.aio);
+	NUTS_PASS(nng_aio_result(client_events.aio));
+	if (nng_aio_result(client_events.aio) == NNG_OK) {
+		nni_pipe_start(nni_aio_get_output(client_events.aio, 0));
+		nni_aio_set_output(client_events.aio, 0, NULL);
+		bool connected = dtls_deadline_wait(
+		    &client_events, 1, 0, true, DTLS_STRESS_TIMEOUT);
+		connected = dtls_deadline_wait(&server_events, 1, 0, false,
 		                DTLS_STRESS_TIMEOUT) &&
 		    connected;
 		if (connected) {
@@ -600,12 +847,32 @@ test_dtls_reconnect(void)
 			    client, NNG_OPT_SENDTIMEO, DTLS_STRESS_TIMEOUT));
 			NUTS_PASS(nng_socket_set_ms(
 			    server, NNG_OPT_RECVTIMEO, DTLS_STRESS_TIMEOUT));
-			NUTS_SEND(client, "reconnected");
-			NUTS_RECV(server, "reconnected");
+			NUTS_SEND(client, "resolver drained");
+			NUTS_RECV(server, "resolver drained");
 		}
 	}
+cleanup:
+	nni_aio_stop(first);
+	if (!released) {
+		nni_aio_finish(gate[1], NNG_OK, 0);
+	}
+	if (thread != NULL) {
+		nng_thread_destroy(thread);
+	}
+	nni_aio_stop(client_events.aio);
+	nni_pipe *pipe = nni_aio_get_output(client_events.aio, 0);
+	if (pipe != NULL) {
+		nni_pipe_close(pipe);
+		nni_pipe_rele(pipe);
+	}
+	nni_dialer_rele(retry.dialer);
 	NUTS_CLOSE(client);
 	NUTS_CLOSE(server);
+	nng_aio_free(first);
+	nng_aio_free(gate[0]);
+	nng_aio_free(gate[1]);
+	nng_cv_free(retry.cv);
+	nng_mtx_free(retry.mtx);
 	dtls_deadline_fini(&client_events);
 	dtls_deadline_fini(&server_events);
 	nng_tls_config_free(ccfg);
@@ -1546,7 +1813,10 @@ NUTS_TESTS = {
 	{ "dtls manual retry", test_dtls_manual_retry },
 	{ "dtls automatic retry", test_dtls_automatic_retry },
 	{ "dtls retry before reap", test_dtls_retry_before_reap },
+	{ "dtls canceled resolver retry", test_dtls_canceled_resolver_retry },
 	{ "dtls reconnect", test_dtls_reconnect },
+	{ "dtls close pending send", test_dtls_close_pending_send },
+	{ "dtls close linger expiry", test_dtls_close_linger_expiry },
 	{ "dtls pending expiry", test_dtls_pending_expiry },
 	{ "dtls TLS 1.3 only", test_dtls_tls13_only },
 	{ "dtls port zero bind", test_dtls_port_zero_bind },

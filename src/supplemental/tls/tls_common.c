@@ -108,6 +108,17 @@ nni_tls_recv(nni_tls_conn *conn, nni_aio *aio)
 	nni_mtx_unlock(&conn->lock);
 }
 
+bool
+nni_tls_send_pending(nni_tls_conn *conn)
+{
+	bool pending;
+	nni_mtx_lock(&conn->bio_lock);
+	pending = conn->bio_send_active || conn->bio_send_len != 0 ||
+	    !nni_lmq_empty(&conn->bio_send_lmq);
+	nni_mtx_unlock(&conn->bio_lock);
+	return (pending);
+}
+
 void
 nni_tls_close(nni_tls_conn *conn)
 {
@@ -438,7 +449,7 @@ tls_bio_send_cb(void *arg)
 {
 	nni_tls_conn *conn = arg;
 	nng_aio      *aio  = &conn->bio_send;
-	int           rv;
+	nng_err       rv;
 	size_t        count;
 
 	nni_mtx_lock(&conn->bio_lock);
@@ -479,11 +490,11 @@ tls_bio_recv_cb(void *arg)
 {
 	nni_tls_conn *conn = arg;
 	nni_aio      *aio  = &conn->bio_recv;
-	int           rv;
+	nng_err       rv;
 
 	nni_mtx_lock(&conn->bio_lock);
 	conn->bio_recv_pend = false;
-	if ((rv = nni_aio_result(aio)) != 0) {
+	if ((rv = nni_aio_result(aio)) != NNG_OK) {
 		tls_bio_error(conn, rv);
 		nni_mtx_unlock(&conn->bio_lock);
 		tls_conn_err(conn, rv);

@@ -83,7 +83,7 @@ struct nni_ws {
 	nni_list         recvq;
 	nni_list         txq;
 	nni_list         rxq;
-	int 		 rxq_len;
+	int              rxq_len;
 	size_t           rxq_size;
 	ws_frame        *txframe;
 	ws_frame        *rxframe;
@@ -114,6 +114,9 @@ struct nni_ws {
 	const char *curhdrkey;
 	const char *curhdrval;
 	void       *nexthdr;
+#ifdef NNG_TEST_LIB
+	nni_atomic_int *test_free_count;
+#endif
 };
 
 struct nni_ws_listener {
@@ -139,6 +142,10 @@ struct nni_ws_listener {
 	size_t              maxframe;
 	size_t              fragsize;
 	size_t              recvmax; // largest message size
+#ifdef NNG_TEST_LIB
+	nni_aio        *test_stop_wait;
+	nni_atomic_int *test_free_count;
+#endif
 };
 
 // The dialer tracks user aios in two lists. The first list is for aios
@@ -339,8 +346,9 @@ ws_apply_mask(uint8_t *buf, size_t len, const uint8_t mask[4])
 {
 	uint32_t mask32;
 
-	// Loading the mask through memcpy makes its byte order match the buffer on
-	// both little- and big-endian hosts, without requiring aligned accesses.
+	// Loading the mask through memcpy makes its byte order match the
+	// buffer on both little- and big-endian hosts, without requiring
+	// aligned accesses.
 	memcpy(&mask32, mask, sizeof(mask32));
 
 #if defined(NNI_WS_HAVE_NEON)
@@ -349,7 +357,8 @@ ws_apply_mask(uint8_t *buf, size_t len, const uint8_t mask[4])
 		const uint32x4_t mask128 = vdupq_n_u32(mask32);
 		while (len >= sizeof(uint8x16_t)) {
 			uint8x16_t word = vld1q_u8(buf);
-			vst1q_u8(buf, veorq_u8(word, vreinterpretq_u8_u32(mask128)));
+			vst1q_u8(buf,
+			    veorq_u8(word, vreinterpretq_u8_u32(mask128)));
 			buf += sizeof(uint8x16_t);
 			len -= sizeof(uint8x16_t);
 		}
@@ -360,7 +369,8 @@ ws_apply_mask(uint8_t *buf, size_t len, const uint8_t mask[4])
 		const __m128i mask128 = _mm_set1_epi32((int) mask32);
 		while (len >= sizeof(__m128i)) {
 			__m128i word = _mm_loadu_si128((const __m128i *) buf);
-			_mm_storeu_si128((__m128i *) buf, _mm_xor_si128(word, mask128));
+			_mm_storeu_si128(
+			    (__m128i *) buf, _mm_xor_si128(word, mask128));
 			buf += sizeof(__m128i);
 			len -= sizeof(__m128i);
 		}
@@ -654,7 +664,7 @@ ws_write_cb(void *arg)
 	nni_ws   *ws = arg;
 	ws_frame *frame;
 	nni_aio  *aio;
-	int       rv;
+	nng_err   rv;
 
 	nni_mtx_lock(&ws->mtx);
 
@@ -663,7 +673,7 @@ ws_write_cb(void *arg)
 		return;
 	}
 	aio = frame->aio;
-	if ((rv = nni_aio_result(&ws->txaio)) != 0) {
+	if ((rv = nni_aio_result(&ws->txaio)) != NNG_OK) {
 		// if tx fails, we can't send a close frame either
 		// we expect the caller to just close this connection
 		ws->txframe = NULL;
@@ -997,7 +1007,7 @@ ws_read_frame_cb(nni_ws *ws, ws_frame *frame)
 			return;
 		}
 		if (frame->final) {
-			ws->inmsg = false;
+			ws->inmsg    = false;
 			message_done = true;
 		}
 		ws->rxframe = NULL;
@@ -1027,7 +1037,7 @@ ws_read_frame_cb(nni_ws *ws, ws_frame *frame)
 		} else {
 			message_done = true;
 		}
-		ws->rxframe = NULL;
+		ws->rxframe  = NULL;
 		ws->rxq_size = frame->len;
 		ws->rxq_len++;
 		NNI_ASSERT(ws->rxq_len == 1);
@@ -1087,7 +1097,7 @@ ws_read_cb(void *arg)
 		return;
 	}
 
-	if (nni_aio_result(aio) != 0) {
+	if (nni_aio_result(aio) != NNG_OK) {
 		// on a read error, we assume the connection was
 		// abruptly closed, and we don't try to shut down nicely
 		ws->closed = true;
@@ -1167,7 +1177,7 @@ ws_read_cb(void *arg)
 		// length of the message has not exceeded our recvmax.
 		// (Protect against an infinite stream of small messages!)
 		if ((!ws->isstream) && (ws->recvmax > 0)) {
-			if (ws->rxq_size + frame->len > ws->recvmax)  {
+			if (ws->rxq_size + frame->len > ws->recvmax) {
 				ws_close(ws, WS_CLOSE_TOO_BIG);
 				nni_mtx_unlock(&ws->mtx);
 				return;
@@ -1320,6 +1330,11 @@ ws_fini(void *arg)
 	nni_aio_fini(&ws->httpaio);
 	nni_aio_fini(&ws->connaio);
 	nni_mtx_fini(&ws->mtx);
+#ifdef NNG_TEST_LIB
+	if (ws->test_free_count != NULL) {
+		nni_atomic_inc(ws->test_free_count);
+	}
+#endif
 	NNI_FREE_STRUCT(ws);
 }
 
@@ -1341,7 +1356,11 @@ ws_http_cb_listener(nni_ws *ws, nni_aio *aio)
 
 	nni_mtx_lock(&l->mtx);
 	nni_list_remove(&l->reply, ws);
-	if (nni_aio_result(aio) != 0) {
+	// Wake shutdown waiters on error as well as successful completion.
+	if (nni_list_empty(&l->reply)) {
+		nni_cv_wake(&l->cv);
+	}
+	if ((nni_aio_result(aio) != NNG_OK) || l->closed) {
 		nni_mtx_unlock(&l->mtx);
 		ws_reap(ws);
 		return;
@@ -1354,9 +1373,6 @@ ws_http_cb_listener(nni_ws *ws, nni_aio *aio)
 	} else {
 		nni_list_append(&l->pend, ws);
 	}
-	if (nni_list_empty(&l->reply)) {
-		nni_cv_wake(&l->cv);
-	}
 	nni_mtx_unlock(&l->mtx);
 }
 
@@ -1365,7 +1381,7 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 {
 	nni_ws_dialer *d;
 	nni_aio       *uaio;
-	int            rv;
+	nng_err        rv;
 	uint16_t       status;
 	char           wskey[29];
 	const char    *ptr;
@@ -1380,7 +1396,7 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 	// Note that its possible that the user canceled the request,
 	// in which case we no longer care, and just go to the error
 	// case to discard the ws.
-	if (((rv = nni_aio_result(aio)) != 0) || (uaio == NULL)) {
+	if (((rv = nni_aio_result(aio)) != NNG_OK) || (uaio == NULL)) {
 		goto err;
 	}
 
@@ -1557,6 +1573,12 @@ ws_listener_stop(void *arg)
 
 	nni_mtx_lock(&l->mtx);
 	while (!nni_list_empty(&l->reply)) {
+#ifdef NNG_TEST_LIB
+		if (l->test_stop_wait != NULL) {
+			nni_aio_finish(l->test_stop_wait, NNG_OK, 0);
+			l->test_stop_wait = NULL;
+		}
+#endif
 		nni_cv_wait(&l->cv);
 	}
 	h          = l->handler;
@@ -1741,6 +1763,9 @@ ws_handler(nng_http *conn, void *arg, nng_aio *aio)
 		status = NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR;
 		goto err;
 	}
+#ifdef NNG_TEST_LIB
+	ws->test_free_count = l->test_free_count;
+#endif
 	nni_list_append(&l->reply, ws);
 	nng_http_write_response(conn, &ws->httpaio);
 	nni_aio_set_output(aio, 0, NULL);
@@ -1808,6 +1833,7 @@ ws_listener_close(void *arg)
 {
 	nni_ws_listener *l = arg;
 	nni_ws          *ws;
+	nni_aio         *aio;
 	nni_mtx_lock(&l->mtx);
 	if (l->closed) {
 		nni_mtx_unlock(&l->mtx);
@@ -1819,14 +1845,87 @@ ws_listener_close(void *arg)
 		nni_http_server_close(l->server);
 		l->started = false;
 	}
-	NNI_LIST_FOREACH (&l->pend, ws) {
+	while ((aio = nni_list_first(&l->aios)) != NULL) {
+		nni_aio_list_remove(aio);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
+	}
+	while ((ws = nni_list_first(&l->pend)) != NULL) {
+		nni_list_remove(&l->pend, ws);
 		ws_close_error(ws, WS_CLOSE_GOING_AWAY);
+		ws_reap(ws);
 	}
 	NNI_LIST_FOREACH (&l->reply, ws) {
 		ws_close_error(ws, WS_CLOSE_GOING_AWAY);
 	}
 	nni_mtx_unlock(&l->mtx);
 }
+
+#ifdef NNG_TEST_LIB
+// Count destruction of real upgraded WebSockets belonging to this listener.
+void
+nni_ws_test_listener_free_count(
+    nng_stream_listener *listener, nni_atomic_int *count)
+{
+	nni_ws_listener *l = (void *) listener;
+	nni_mtx_lock(&l->mtx);
+	l->test_free_count = count;
+	nni_mtx_unlock(&l->mtx);
+}
+
+bool
+nni_ws_test_listener_has_pending(nng_stream_listener *listener)
+{
+	nni_ws_listener *l = (void *) listener;
+	nni_mtx_lock(&l->mtx);
+	bool pending = !nni_list_empty(&l->pend);
+	nni_mtx_unlock(&l->mtx);
+	return (pending);
+}
+
+// Queue a controlled connection without an HTTP handshake. The listener owns
+// the stream. The test explicitly completes an active reply AIO.
+nng_err
+nni_ws_test_listener_queue(nng_stream_listener *listener, nng_stream *stream,
+    bool replying, nni_aio *waiting, nni_aio **reply)
+{
+	nni_ws_listener *l = (void *) listener;
+	nni_ws          *ws;
+	nng_err          rv;
+
+	if ((rv = ws_init(&ws)) != NNG_OK) {
+		return (rv);
+	}
+	ws->stream   = stream;
+	ws->server   = true;
+	ws->isstream = true;
+	ws->listener = l;
+	ws->ready    = !replying;
+	nni_mtx_lock(&l->mtx);
+	if (replying) {
+		nni_aio_set_timeout(&ws->httpaio, NNG_DURATION_INFINITE);
+		bool started = nni_aio_start(&ws->httpaio, NULL, NULL);
+		NNI_ASSERT(started);
+		NNI_ARG_UNUSED(started);
+		*reply            = &ws->httpaio;
+		l->test_stop_wait = waiting;
+		nni_list_append(&l->reply, ws);
+	} else {
+		nni_list_append(&l->pend, ws);
+	}
+	nni_mtx_unlock(&l->mtx);
+	return (NNG_OK);
+}
+
+// Allow a failed regression to release a shutdown waiter before cleanup.
+void
+nni_ws_test_listener_wake(nng_stream_listener *listener)
+{
+	nni_ws_listener *l = (void *) listener;
+	nni_mtx_lock(&l->mtx);
+	nni_cv_wake(&l->cv);
+	nni_mtx_unlock(&l->mtx);
+}
+#endif
 
 // XXX: Consider replacing this with an option.
 void
@@ -2257,14 +2356,14 @@ ws_conn_cb(void *arg)
 	nni_ws_dialer *d;
 	nni_ws        *ws;
 	nni_aio       *uaio;
-	int            rv;
+	nng_err        rv;
 	uint8_t        raw[16];
 	ws_header     *hdr;
 
 	ws = arg;
 
 	d = ws->dialer;
-	if ((rv = nni_aio_result(&ws->connaio)) != 0) {
+	if ((rv = nni_aio_result(&ws->connaio)) != NNG_OK) {
 		nni_mtx_lock(&ws->mtx);
 		if ((uaio = ws->useraio) != NULL) {
 			ws->useraio = NULL;
