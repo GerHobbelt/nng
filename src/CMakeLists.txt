@@ -54,17 +54,17 @@ target_include_directories(nng_testing PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
 install(TARGETS ${PROJECT_NAME}
         EXPORT ${PROJECT_NAME}-target
-        FRAMEWORK DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Library
-        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Library
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Library
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Tools
+        FRAMEWORK DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT application
         )
 
 install(EXPORT ${PROJECT_NAME}-target
         FILE ${PROJECT_NAME}-targets.cmake
         NAMESPACE nng::
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}
-        COMPONENT Library
+        COMPONENT devel
         )
 
 export(EXPORT ${PROJECT_NAME}-target
@@ -74,7 +74,7 @@ export(EXPORT ${PROJECT_NAME}-target
 # Install the header files.
 install(DIRECTORY ../include/nng
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        COMPONENT Headers)
+        COMPONENT devel)
 
 # These are promoted for testing
 set(NNG_SUPP_BASE64 ${NNG_SUPP_BASE64} PARENT_SCOPE)
@@ -100,4 +100,4 @@ configure_package_config_file(${PROJECT_SOURCE_DIR}/cmake/${PROJECT_NAME}-config
 
 install(FILES "${project_config}" "${version_config}" ${PROJECT_SOURCE_DIR}/cmake/FindMbedTLS.cmake
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}"
-        COMPONENT Library)
+        COMPONENT devel)
